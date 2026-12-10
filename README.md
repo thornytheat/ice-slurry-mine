@@ -43,8 +43,8 @@ The codebase is organized as a strict directed acyclic graph of seven independen
 | `drift_tunnel_sum` | 30-digit `Decimal` canonical pairwise binary-tree folding across mine drift tunnels and exact late-pipe retraction without floating-point residual drift. |
 | `pump_loss_accum` | Shift-boundary cooling-loss ridge gradient accumulation in 30-digit `Decimal`, global L2 norm capping, inverse-time shift decay scheduling, and calibration-epoch fencing. |
 | `blockage_guard` | Robust median/MAD ice-plug blockage detection, quarantine holds, shard attenuation, overflow/underflow-safe pressure-drop weighting, and stale-epoch rejection. |
-| `cooling_ckpt_repo` | SQLite WAL checkpoint ledger (`cooling_epochs`, `pipe_batches`, `blockage_holds`) using `BEGIN IMMEDIATE` optimistic concurrency, idempotent batch keys, late retraction, and cross-module rollback isolation. |
-| `chill_parity_check` | Automated parity probing across single-item, microbatch, full-pass, shuffled, multi-tunnel, and padded topologies, `tracemalloc` O(N) memory linearity verification, and fault replay. |
+| `cooling_ckpt_repo` | SQLite WAL checkpoint ledger (`cooling_epochs`, `pipe_batches`, `blockage_holds`, `shift_windows`, `shift_segments`, `blockage_overrides`, `shift_reports`) using `BEGIN IMMEDIATE` optimistic concurrency, idempotent batch keys, canonical shift telemetry, late quarantine records, late retraction, report reuse tracking, and cross-module rollback isolation. |
+| `chill_parity_check` | Automated parity probing across single-item, microbatch, full-pass, shuffled, multi-tunnel, and padded topologies, shift-report parity across split/whole/late-quarantine recomputes, `tracemalloc` O(N) memory linearity, a doubled-scale time/memory budget probe, and fault replay. |
 
 ## HTTP API
 
@@ -54,7 +54,9 @@ The `ThreadingHTTPServer` service exposes JSON endpoints:
 - `GET /routes`: machine-readable route catalog.
 - `POST /api/v1/cooling/commit`: frames, guards, folds, steps, and atomically commits a shift telemetry payload (idempotent by `batch_key`).
 - `GET /api/v1/cooling/epochs?shift_id=...`: lists committed and rolled-back calibration epochs.
-- `POST /api/v1/cooling/retract`: retracts a previously committed `batch_key` and recomputes shift heat loss.
+- `GET /api/v1/cooling/reports?shift_id=...`: lists published shift reports with measured/available/quarantined capacity, prediction, and reuse status (`CURRENT`/`REUSABLE`/`SUPERSEDED`).
+- `POST /api/v1/cooling/quarantine`: applies a late quarantine record or releases a sealed pipe segment, recomputing available capacity and prediction.
+- `POST /api/v1/cooling/retract`: retracts a previously committed `batch_key` and recomputes shift heat loss, capacity, and prediction.
 - `POST /api/v1/cooling/rollback`: rolls back a shift to `target_epoch` and fences downstream accumulators, ledgers, and blockage guards.
 
 See [docs/DESIGN.md](docs/DESIGN.md) and [docs/SPEC.md](docs/SPEC.md) for detailed mathematical invariants and payload schemas.

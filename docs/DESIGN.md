@@ -43,22 +43,32 @@ No circular imports exist, and no shared utility grab-bag module is used.
 - Segment heat-loss and cooling-capacity values are converted to 30-digit `Decimal` values, canonically ordered, and folded through a balanced binary pairwise tree (`pairwise_decimal_sum`).
 - Single-item, microbatch, full-pass, shuffled, multi-tunnel, and padded runs yield identical `Decimal` strings down to `1e-18`.
 - Late-pipe retraction removes invalidated reading IDs from the canonical contribution set and refolds cleanly without floating-point residual drift.
+- Each contribution exposes `effective_loss_dec` and `effective_capacity_dec` scaled by its attenuation factor, so a quarantined segment keeps its measured (gross) capacity in the inventory rollup while contributing zero available capacity and zero effective loss.
+- Rollups publish both `measured_capacity_dec` (gross) and `available_capacity_dec` (post-quarantine), plus `quarantined_capacity_dec` and matching counts, alongside the effective heat loss.
 
 ### 3.4 Shift-Boundary Gradient Accumulation (`pump_loss_accum`)
 - Per-segment cooling-loss ridge gradients are accumulated in 30-digit `Decimal` inside `PumpLossAccumulator` across arbitrary microbatch splits.
 - Global L2 norm capping (`clip_l2_vector`) and inverse-time shift learning-rate decay execute strictly once at `apply_shift_step`, preserving exact equivalence between microbatch and full-pass weight updates.
 - Calibration-epoch fencing rejects stale microbatch commits (`StaleEpochError`).
+- `predict_total_loss_dec` folds per-segment predictions through the same pairwise `Decimal` tree and applies per-segment attenuation, so fully quarantined segments drop out of the forecast and split/whole predictions match bit-for-bit.
 
 ### 3.5 Ice-Plug Quarantine and Safe Pressure Weighting (`blockage_guard`)
 - Order-invariant median and scaled MAD thresholds combined with hard pressure-drop and high-ice/low-flow signatures detect localized ice plugs.
 - Hard plugs receive `attenuation_factor = 0.0` (quarantined); moderate pressure surges receive configured soft attenuation so a single anomalous branch cannot corrupt global heat-loss model weights.
 - Inverse pressure-drop weights shift negative logits by `max(logits)` before exponentiation, ensuring numerical stability even for `1e4` or `-1e4` kPa anomalies.
 
-### 3.6 SQLite WAL Optimistic Concurrency and Rollback Isolation (`cooling_ckpt_repo`)
+### 3.6 Canonical Shift Recompute and Late Quarantine (`pipeline`)
+- `commit_shift_payload` persists raw per-segment telemetry atomically with its batch in `shift_segments`; duplicate `reading_id`s resolve by canonical order, never by arrival order, and framing windows union across batches.
+- `recompute_shift` is a pure function of (persisted segments, window union, active quarantine overrides). It frames, runs the guard, merges late overrides, folds contributions, applies one shift-boundary gradient step, and predicts. Its output — measured/available/quarantined capacity, effective loss, prediction, weights, and input digest — is identical for whole-batch, split-batch, and shuffled ingestion.
+- Ingestion stays O(batch); the canonical report is materialized in one O(N) pass on first read of an epoch and cached by `input_digest`, so doubling telemetry keeps both runtime and peak memory within 2.5×.
+- A late quarantine record (`POST /api/v1/cooling/quarantine`, action `quarantine`) recomputes the shift at a new epoch: available capacity and prediction fall while measured capacity is preserved. Releasing a segment (action `release`) re-includes it and restores capacity and prediction.
+- Reports are retained with an SHA-256 digest of canonical inputs plus effective attenuation. On recompute the system marks each earlier report `CURRENT` (active epoch, matching digest), `REUSABLE` (an earlier report whose inputs still match exactly — e.g. after a release restores the pre-quarantine state), or `SUPERSEDED` (inputs no longer match).
+
+### 3.7 SQLite WAL Optimistic Concurrency and Rollback Isolation (`cooling_ckpt_repo`)
 - Writes execute inside explicit `BEGIN IMMEDIATE` transactions with `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, and `PRAGMA busy_timeout=5000`.
 - Duplicate `batch_key` commits return idempotent replays without double counting.
 - Mismatched `expected_epoch` raises `EpochConflictError` (HTTP 409).
-- `rollback_to_epoch` atomically invalidates post-target epochs, batches, and blockage holds, and synchronously resets downstream `PumpLossAccumulator`, `DriftTunnelLedger`, and `BlockageGuardArbiter` so stale uncommitted microbatch buffers cannot leak across rollbacks.
+- `rollback_to_epoch` atomically invalidates post-target epochs, batches, canonical segments, overrides, and blockage holds, marks newer reports `SUPERSEDED`, and synchronously resets downstream `PumpLossAccumulator`, `DriftTunnelLedger`, and `BlockageGuardArbiter` so stale uncommitted microbatch buffers cannot leak across rollbacks.
 
 ## 4. Phase-2 Extension Opportunities
 

@@ -89,6 +89,10 @@ def fold_tunnel_rollups(
     per_tunnel: Dict[str, TunnelHeatAggregate] = {}
     all_loss_values: List[Decimal] = []
     all_cap_values: List[Decimal] = []
+    all_available_cap_values: List[Decimal] = []
+    all_quarantined_cap_values: List[Decimal] = []
+    available_count = 0
+    quarantined_count = 0
 
     with localcontext() as ctx:
         ctx.prec = DECIMAL_PRECISION
@@ -97,8 +101,13 @@ def fold_tunnel_rollups(
             t_items = by_tunnel[tunnel_id]
             t_losses = [c.effective_loss_dec() for c in t_items]
             t_caps = [c.capacity_dec for c in t_items]
+            t_available = [c.effective_capacity_dec() for c in t_items]
             t_loss_sum = pairwise_decimal_sum(t_losses).quantize(_QUANT)
             t_cap_sum = pairwise_decimal_sum(t_caps).quantize(_QUANT)
+            t_available_sum = pairwise_decimal_sum(t_available).quantize(_QUANT)
+            t_quarantined_sum = (t_cap_sum - t_available_sum).quantize(_QUANT)
+            t_available_count = sum(1 for c in t_items if not c.is_quarantined)
+            t_quarantined_count = len(t_items) - t_available_count
             mean_loss = float(t_loss_sum / Decimal(len(t_items)))
             per_tunnel[tunnel_id] = TunnelHeatAggregate(
                 tunnel_id=tunnel_id,
@@ -107,24 +116,45 @@ def fold_tunnel_rollups(
                 total_capacity_dec=format(t_cap_sum, "f"),
                 mean_heat_loss_kw=mean_loss,
                 reading_ids=tuple(c.reading_id for c in t_items),
+                total_measured_capacity_dec=format(t_cap_sum, "f"),
+                total_available_capacity_dec=format(t_available_sum, "f"),
+                available_count=t_available_count,
+                quarantined_count=t_quarantined_count,
             )
             all_loss_values.extend(t_losses)
             all_cap_values.extend(t_caps)
+            all_available_cap_values.extend(t_available)
+            all_quarantined_cap_values.extend(
+                c.capacity_dec - c.effective_capacity_dec() for c in t_items
+            )
+            available_count += t_available_count
+            quarantined_count += t_quarantined_count
 
         # Canonical global fold over the full sorted segment list ensures that
         # partitioning by tunnel or chunk size produces bit-identical totals.
         global_loss = pairwise_decimal_sum(all_loss_values).quantize(_QUANT)
         global_cap = pairwise_decimal_sum(all_cap_values).quantize(_QUANT)
+        global_available_cap = pairwise_decimal_sum(all_available_cap_values).quantize(_QUANT)
+        global_quarantined_cap = pairwise_decimal_sum(all_quarantined_cap_values).quantize(_QUANT)
 
+    measured_cap_str = format(global_cap, "f")
+    available_cap_str = format(global_available_cap, "f")
     return ShiftHeatRollup(
         shift_id=shift_id,
         calibration_epoch=calibration_epoch,
         active_count=len(ordered),
         total_heat_loss_dec=format(global_loss, "f"),
         total_heat_loss_kw=float(global_loss),
-        total_capacity_dec=format(global_cap, "f"),
+        total_capacity_dec=measured_cap_str,
         per_tunnel=per_tunnel,
         retracted_count=retracted_count,
+        measured_capacity_dec=measured_cap_str,
+        available_capacity_dec=available_cap_str,
+        total_measured_capacity_dec=measured_cap_str,
+        total_available_capacity_dec=available_cap_str,
+        quarantined_capacity_dec=format(global_quarantined_cap, "f"),
+        available_count=available_count,
+        quarantined_count=quarantined_count,
     )
 
 

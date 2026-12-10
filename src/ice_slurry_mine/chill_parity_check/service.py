@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from decimal import Decimal
 import random
+import time
 import tracemalloc
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from ice_slurry_mine.blockage_guard.service import BlockageGuardArbiter
 from ice_slurry_mine.chill_parity_check.contracts import (
     FaultReplayReport,
     MemoryProbeReport,
     ParitySuiteReport,
+    ReportParityReport,
+    ScaleProbeReport,
+    ShiftReportOutcome,
     TopologyOutcome,
 )
 from ice_slurry_mine.cooling_ckpt_repo.contracts import BatchCommitCommand, EpochConflictError
@@ -121,6 +126,11 @@ def _evaluate_partitioned_slices(
         total_heat_loss_kw=rollup.total_heat_loss_kw,
         weights_after=step.weights_after,
         mean_squared_error=step.mean_squared_error,
+        measured_capacity_dec=rollup.measured_capacity_dec,
+        available_capacity_dec=rollup.available_capacity_dec,
+        quarantined_capacity_dec=rollup.quarantined_capacity_dec,
+        available_count=rollup.available_count,
+        quarantined_count=rollup.quarantined_count,
     )
 
 
@@ -203,7 +213,16 @@ def run_topology_parity_probe(
         max_loss_diff = max(max_loss_diff, float(loss_diff))
         w_diff = max(abs(a - b) for a, b in zip(outcome.weights_after, ref.weights_after))
         max_weight_diff = max(max_weight_diff, w_diff)
-        if outcome.total_heat_loss_dec != ref.total_heat_loss_dec or w_diff > 1e-12:
+        capacity_mismatch = (
+            outcome.measured_capacity_dec != ref.measured_capacity_dec
+            or outcome.available_capacity_dec != ref.available_capacity_dec
+            or outcome.quarantined_capacity_dec != ref.quarantined_capacity_dec
+        )
+        if (
+            outcome.total_heat_loss_dec != ref.total_heat_loss_dec
+            or w_diff > 1e-12
+            or capacity_mismatch
+        ):
             all_matched = False
 
     return ParitySuiteReport(
@@ -248,6 +267,223 @@ def run_memory_linearity_probe(
         scale_factor=round(scale, 2),
         memory_ratio=round(ratio, 3),
         is_linear_bounded=is_bounded,
+    )
+
+
+def run_report_parity_probe(
+    readings: Sequence[PipeSegmentReading],
+    policy: ShiftWindowPolicy,
+    quarantine_reading_id: Optional[str] = None,
+) -> ReportParityReport:
+    """Verify shift reports match across whole, split, shuffled, and late-quarantine runs.
+
+    Every topology persists the same canonical telemetry into an independent
+    pipeline, optionally with a late quarantine record, and the published report
+    (measured/available capacity, effective loss, prediction, weights) must match.
+    """
+    from ice_slurry_mine.pipeline import QUARANTINE_ACTION, CoolingAlignmentPipeline
+
+    raw = [asdict(r) for r in readings]
+    meta = {
+        "shift_id": policy.shift_id,
+        "window_start_ts": policy.window_start_ts,
+        "window_cutoff_ts": policy.window_cutoff_ts,
+    }
+
+    def _run(mode: str, batches: Sequence[Sequence[dict]], late_quarantine: bool) -> ShiftReportOutcome:
+        pipeline = CoolingAlignmentPipeline(db_path=":memory:")
+        try:
+            for index, batch in enumerate(batches):
+                pipeline.commit_shift_payload(
+                    dict(
+                        meta,
+                        batch_key=f"{mode}-b{index}",
+                        expected_epoch=index,
+                        readings=list(batch),
+                    )
+                )
+            if late_quarantine and quarantine_reading_id is not None:
+                pipeline.apply_quarantine_action(
+                    policy.shift_id,
+                    quarantine_reading_id,
+                    QUARANTINE_ACTION,
+                    reason="late_pressure_hold",
+                )
+            report = pipeline.latest_report(policy.shift_id)
+            assert report is not None
+            return ShiftReportOutcome(
+                mode=mode,
+                input_digest=str(report["payload"]["input_digest"]),
+                measured_heat_loss_dec=str(report["payload"]["measured_heat_loss_dec"]),
+                effective_heat_loss_dec=str(report["payload"]["effective_heat_loss_dec"]),
+                measured_capacity_dec=str(report["payload"]["measured_capacity_dec"]),
+                available_capacity_dec=str(report["payload"]["available_capacity_dec"]),
+                quarantined_capacity_dec=str(report["payload"]["quarantined_capacity_dec"]),
+                predicted_heat_loss_dec=str(report["payload"]["predicted_heat_loss_dec"]),
+                active_segment_count=int(report["payload"]["active_segment_count"]),
+                available_count=int(report["payload"]["available_count"]),
+                quarantined_count=int(report["payload"]["quarantined_count"]),
+                weights_after=tuple(report["payload"].get("weights_after", ())) or _report_weights(report),
+            )
+        finally:
+            pipeline.close()
+
+    rng = random.Random(7)
+    shuffled = list(raw)
+    rng.shuffle(shuffled)
+    outcomes: Dict[str, ShiftReportOutcome] = {}
+    outcomes["whole"] = _run("whole", [raw], late_quarantine=False)
+    outcomes["split"] = _run("split", [raw[i::3] for i in range(3)], late_quarantine=False)
+    outcomes["single"] = _run("single", [[item] for item in raw], late_quarantine=False)
+    outcomes["shuffled"] = _run("shuffled", [shuffled], late_quarantine=False)
+    quarantine_outcomes: Dict[str, ShiftReportOutcome] = {}
+    if quarantine_reading_id is not None:
+        quarantine_outcomes["whole_late_quarantine"] = _run(
+            "whole_late_quarantine", [raw], late_quarantine=True
+        )
+        quarantine_outcomes["split_late_quarantine"] = _run(
+            "split_late_quarantine", [raw[i::2] for i in range(2)], late_quarantine=True
+        )
+        quarantine_outcomes["shuffled_late_quarantine"] = _run(
+            "shuffled_late_quarantine", [shuffled[i::2] for i in range(2)], late_quarantine=True
+        )
+        outcomes.update(quarantine_outcomes)
+
+    ref = outcomes["whole"]
+    max_capacity_diff = 0.0
+    max_prediction_diff = 0.0
+    max_weight_diff = 0.0
+    all_matched = True
+
+    def _compare(group: Sequence[ShiftReportOutcome], reference: ShiftReportOutcome) -> bool:
+        nonlocal max_capacity_diff, max_prediction_diff, max_weight_diff
+        matched = True
+        for outcome in group:
+            max_capacity_diff = max(
+                max_capacity_diff,
+                abs(float(Decimal(outcome.available_capacity_dec) - Decimal(reference.available_capacity_dec))),
+                abs(float(Decimal(outcome.measured_capacity_dec) - Decimal(reference.measured_capacity_dec))),
+            )
+            max_prediction_diff = max(
+                max_prediction_diff,
+                abs(float(Decimal(outcome.predicted_heat_loss_dec) - Decimal(reference.predicted_heat_loss_dec))),
+            )
+            if outcome.weights_after and reference.weights_after:
+                max_weight_diff = max(
+                    max_weight_diff,
+                    max(abs(a - b) for a, b in zip(outcome.weights_after, reference.weights_after)),
+                )
+            if (
+                outcome.input_digest != reference.input_digest
+                or outcome.effective_heat_loss_dec != reference.effective_heat_loss_dec
+                or outcome.measured_capacity_dec != reference.measured_capacity_dec
+                or outcome.available_capacity_dec != reference.available_capacity_dec
+                or outcome.predicted_heat_loss_dec != reference.predicted_heat_loss_dec
+                or outcome.quarantined_count != reference.quarantined_count
+            ):
+                matched = False
+        return matched
+
+    baseline_group = [outcomes[name] for name in ("whole", "split", "single", "shuffled")]
+    all_matched = _compare(baseline_group, ref) and all_matched
+    if quarantine_outcomes:
+        q_ref = quarantine_outcomes["whole_late_quarantine"]
+        quarantine_group = [
+            quarantine_outcomes[name]
+            for name in (
+                "whole_late_quarantine",
+                "split_late_quarantine",
+                "shuffled_late_quarantine",
+            )
+        ]
+        all_matched = _compare(quarantine_group, q_ref) and all_matched
+        # A late quarantine record must free capacity: measured stays, available drops.
+        if not (
+            Decimal(q_ref.measured_capacity_dec) == Decimal(ref.measured_capacity_dec)
+            and Decimal(q_ref.available_capacity_dec) < Decimal(ref.available_capacity_dec)
+            and q_ref.quarantined_count > ref.quarantined_count
+        ):
+            all_matched = False
+
+    return ReportParityReport(
+        shift_id=policy.shift_id,
+        reference_mode="whole",
+        all_matched=all_matched,
+        max_capacity_diff=max_capacity_diff,
+        max_prediction_diff=max_prediction_diff,
+        max_weight_diff=max_weight_diff,
+        outcomes=outcomes,
+    )
+
+
+def _report_weights(report: dict) -> Tuple[float, ...]:
+    payload = report.get("payload", {})
+    weights = payload.get("weights_after")
+    return tuple(weights) if weights else ()
+
+
+def run_scale_budget_probe(
+    small_items: int = 240,
+    max_ratio: float = 2.5,
+    repetitions: int = 5,
+) -> ScaleProbeReport:
+    """Confirm doubling telemetry keeps runtime and peak memory within 2.5x.
+
+    Runtime is taken as the best of several repeats (after a discarded warm-up)
+    so scheduler noise does not masquerade as super-linear scaling; peak memory
+    is the maximum observed across repeats.
+    """
+    from ice_slurry_mine.pipeline import CoolingAlignmentPipeline
+
+    large_items = small_items * 2
+
+    def _once(count: int) -> Tuple[float, float]:
+        readings, policy = generate_shift_readings(count=count, seed=9812 + count)
+        payload = {
+            "shift_id": policy.shift_id,
+            "window_start_ts": policy.window_start_ts,
+            "window_cutoff_ts": policy.window_cutoff_ts,
+            "readings": [asdict(r) for r in readings],
+        }
+        tracemalloc.start()
+        start = time.perf_counter()
+        pipeline = CoolingAlignmentPipeline(db_path=":memory:")
+        try:
+            pipeline.commit_shift_payload(dict(payload, batch_key="scale-b0", expected_epoch=0))
+            # Publishing the shift report is part of the end-to-end workflow.
+            pipeline.latest_report(policy.shift_id)
+        finally:
+            pipeline.close()
+        elapsed = time.perf_counter() - start
+        _, peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        return elapsed, peak_bytes / 1024.0
+
+    def _measure(count: int) -> Tuple[float, float]:
+        _once(count)  # warm-up discarded
+        best_seconds = float("inf")
+        peak_kb = 0.0
+        for _ in range(max(1, repetitions)):
+            elapsed, peak = _once(count)
+            best_seconds = min(best_seconds, elapsed)
+            peak_kb = max(peak_kb, peak)
+        return best_seconds, peak_kb
+
+    small_seconds, small_kb = _measure(small_items)
+    large_seconds, large_kb = _measure(large_items)
+    time_ratio = large_seconds / max(small_seconds, 1e-9)
+    memory_ratio = large_kb / max(small_kb, 1e-9)
+    return ScaleProbeReport(
+        small_items=small_items,
+        large_items=large_items,
+        small_seconds=round(small_seconds, 6),
+        large_seconds=round(large_seconds, 6),
+        small_peak_kb=round(small_kb, 2),
+        large_peak_kb=round(large_kb, 2),
+        time_ratio=round(time_ratio, 3),
+        memory_ratio=round(memory_ratio, 3),
+        max_ratio=max_ratio,
+        is_within_budget=time_ratio <= max_ratio and memory_ratio <= max_ratio,
     )
 
 

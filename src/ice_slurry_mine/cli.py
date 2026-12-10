@@ -15,6 +15,8 @@ from ice_slurry_mine.chill_parity_check.service import (
     generate_shift_readings,
     run_fault_replay_suite,
     run_memory_linearity_probe,
+    run_report_parity_probe,
+    run_scale_budget_probe,
     run_topology_parity_probe,
 )
 from ice_slurry_mine.drift_tunnel_sum.service import build_contributions, fold_tunnel_rollups
@@ -111,7 +113,11 @@ def run_fault_replay_command() -> Dict[str, Any]:
     """Execute topology parity probe, memory linearity check, and fault replay suite."""
     readings, policy = generate_shift_readings(count=24, seed=9812)
     parity = run_topology_parity_probe(readings, policy)
+    report_parity = run_report_parity_probe(
+        readings, policy, quarantine_reading_id="seg-r0004"
+    )
     memory = run_memory_linearity_probe(small_items=100, large_items=400)
+    scale = run_scale_budget_probe(small_items=120, max_ratio=2.5)
     faults = run_fault_replay_suite()
     return {
         "command": "fault-replay",
@@ -121,9 +127,23 @@ def run_fault_replay_command() -> Dict[str, Any]:
             "max_weight_diff": parity.max_weight_diff,
             "modes": sorted(parity.outcomes.keys()),
         },
+        "report_parity": {
+            "all_matched": report_parity.all_matched,
+            "max_capacity_diff": report_parity.max_capacity_diff,
+            "max_prediction_diff": report_parity.max_prediction_diff,
+            "max_weight_diff": report_parity.max_weight_diff,
+            "modes": sorted(report_parity.outcomes.keys()),
+        },
         "memory_linearity": asdict(memory),
+        "scale_budget": asdict(scale),
         "faults": asdict(faults),
-        "overall_ok": parity.all_matched and memory.is_linear_bounded and faults.all_faults_passed,
+        "overall_ok": (
+            parity.all_matched
+            and report_parity.all_matched
+            and memory.is_linear_bounded
+            and scale.is_within_budget
+            and faults.all_faults_passed
+        ),
     }
 
 

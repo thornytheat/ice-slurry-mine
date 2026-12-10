@@ -21,6 +21,8 @@ ROUTE_TABLE = (
     {"method": "GET", "path": "/routes", "summary": "Registered HTTP API route catalog"},
     {"method": "POST", "path": "/api/v1/cooling/commit", "summary": "Commit shift pipe telemetry batch"},
     {"method": "GET", "path": "/api/v1/cooling/epochs", "summary": "List committed/rolled-back epochs"},
+    {"method": "GET", "path": "/api/v1/cooling/reports", "summary": "List published shift reports and reuse status"},
+    {"method": "POST", "path": "/api/v1/cooling/quarantine", "summary": "Apply late quarantine record or release pipe segment"},
     {"method": "POST", "path": "/api/v1/cooling/rollback", "summary": "Roll back shift to earlier epoch"},
     {"method": "POST", "path": "/api/v1/cooling/retract", "summary": "Retract late-invalidated pipe batch"},
 )
@@ -56,6 +58,30 @@ class CoolingApiRouter:
                 shift_id = query.get("shift_id", [None])[0]
                 epochs = self._pipeline.list_epochs(shift_id=shift_id)
                 return HTTPStatus.OK, {"epochs": epochs, "count": len(epochs)}
+            if verb == "GET" and path == "/api/v1/cooling/reports":
+                shift_id = query.get("shift_id", [None])[0]
+                if not shift_id:
+                    return HTTPStatus.BAD_REQUEST, {"error": "shift_id is required"}
+                reports = self._pipeline.list_reports(str(shift_id))
+                return HTTPStatus.OK, {"reports": reports, "count": len(reports)}
+            if verb == "POST" and path == "/api/v1/cooling/quarantine":
+                if not isinstance(body, dict):
+                    return HTTPStatus.BAD_REQUEST, {"error": "JSON object body required"}
+                for key in ("shift_id", "reading_id", "action"):
+                    if key not in body:
+                        return HTTPStatus.BAD_REQUEST, {"error": f"{key} is required"}
+                result = self._pipeline.apply_quarantine_action(
+                    shift_id=str(body["shift_id"]),
+                    reading_id=str(body["reading_id"]),
+                    action=str(body["action"]),
+                    reason=str(body.get("reason", "")),
+                    attenuation_factor=(
+                        float(body["attenuation_factor"])
+                        if body.get("attenuation_factor") is not None
+                        else None
+                    ),
+                )
+                return HTTPStatus.OK, result
             if verb == "POST" and path == "/api/v1/cooling/commit":
                 if not isinstance(body, dict):
                     return HTTPStatus.BAD_REQUEST, {"error": "JSON object body required"}

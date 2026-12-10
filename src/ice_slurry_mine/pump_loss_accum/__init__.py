@@ -12,6 +12,7 @@ from ice_slurry_mine.pump_loss_accum.service import (
     clip_l2_vector,
     compute_segment_gradient,
     predict_segment_loss,
+    predict_total_loss_dec,
     scheduled_learning_rate,
 )
 
@@ -25,5 +26,6 @@ __all__ = [
     "clip_l2_vector",
     "compute_segment_gradient",
     "predict_segment_loss",
+    "predict_total_loss_dec",
     "scheduled_learning_rate",
 ]

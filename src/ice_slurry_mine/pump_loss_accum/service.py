@@ -46,6 +46,35 @@ def predict_segment_loss(
     )
 
 
+def predict_total_loss_dec(
+    records: Iterable[SegmentEnthalpyRecord],
+    weights: Tuple[float, float, float, float],
+    attenuation_by_reading: Optional[Dict[str, float]] = None,
+) -> str:
+    """Fold per-segment predicted losses into one exact Decimal shift prediction.
+
+    Callers may pass ``attenuation_by_reading`` so partially attenuated segments
+    contribute proportionally and fully quarantined (factor 0) segments drop out;
+    a blocked pipe therefore cannot skew the forecast.
+    """
+    if len(weights) != _DIM:
+        raise PumpLossAccumError("weights must have length 4")
+    att_map = attenuation_by_reading or {}
+    with localcontext() as ctx:
+        ctx.prec = DECIMAL_PRECISION
+        ctx.rounding = ROUND_HALF_EVEN
+        ordered = sorted(
+            records,
+            key=lambda r: (r.mine_level_m, r.tunnel_id, r.pipe_segment_id, r.reading_id),
+        )
+        values = [
+            _dec(predict_segment_loss(rec, weights)) * _dec(att_map.get(rec.reading_id, 1.0))
+            for rec in ordered
+        ]
+        total = pairwise_decimal_sum(values)
+        return format(total, "f")
+
+
 def compute_segment_gradient(
     record: SegmentEnthalpyRecord,
     weights: Tuple[float, float, float, float],
